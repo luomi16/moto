@@ -391,7 +391,7 @@ def test_delete_fleet():
     assert delete_fleet_out["SuccessfulFleetDeletions"][0]["FleetId"] == fleet_id
     assert (
         delete_fleet_out["SuccessfulFleetDeletions"][0]["CurrentFleetState"]
-        == "deleted"
+        == "deleted_terminating"
     )
 
     fleets = conn.describe_fleets(FleetIds=[fleet_id])["Fleets"]
@@ -399,12 +399,93 @@ def test_delete_fleet():
 
     target_capacity_specification = fleets[0]["TargetCapacitySpecification"]
     assert target_capacity_specification["TotalTargetCapacity"] == 0
-    assert fleets[0]["FleetState"] == "deleted"
+    assert fleets[0]["FleetState"] == "deleted_terminating"
 
     # Instances should be terminated
     instance_res = conn.describe_fleet_instances(FleetId=fleet_id)
     instances = instance_res["ActiveInstances"]
     assert len(instances) == 0
+
+
+@mock_ec2
+def test_delete_fleet_without_terminating_instances():
+    """Test that deleting a fleet without terminating instances keeps instances running"""
+    conn = boto3.client("ec2", region_name="us-west-2")
+    launch_template_id, _ = get_launch_template(conn)
+
+    # Create a fleet with 3 instances
+    fleet_res = conn.create_fleet(
+        LaunchTemplateConfigs=[
+            {
+                "LaunchTemplateSpecification": {
+                    "LaunchTemplateId": launch_template_id,
+                    "Version": "1",
+                },
+            },
+        ],
+        TargetCapacitySpecification={
+            "DefaultTargetCapacityType": "spot",
+            "OnDemandTargetCapacity": 1,
+            "SpotTargetCapacity": 2,
+            "TotalTargetCapacity": 3,
+        },
+        SpotOptions={
+            "AllocationStrategy": "lowestPrice",
+            "InstanceInterruptionBehavior": "terminate",
+        },
+        Type="maintain",
+        ValidFrom="2020-01-01T00:00:00Z",
+        ValidUntil="2020-12-31T00:00:00Z",
+    )
+    fleet_id = fleet_res["FleetId"]
+
+    # Verify instances are created
+    instance_res = conn.describe_fleet_instances(FleetId=fleet_id)
+    instances_before = instance_res["ActiveInstances"]
+    assert len(instances_before) == 3
+    instance_ids = [i["InstanceId"] for i in instances_before]
+
+    # Delete fleet WITHOUT terminating instances
+    delete_fleet_out = conn.delete_fleets(
+        FleetIds=[fleet_id], TerminateInstances=False
+    )
+
+    # Check the fleet state - should be deleted_running, not deleted
+    assert len(delete_fleet_out["SuccessfulFleetDeletions"]) == 1
+    assert delete_fleet_out["SuccessfulFleetDeletions"][0]["FleetId"] == fleet_id
+    current_state = delete_fleet_out["SuccessfulFleetDeletions"][0]["CurrentFleetState"]
+    assert current_state == "deleted_running"
+
+    # Verify fleet state in describe_fleets
+    fleets = conn.describe_fleets(FleetIds=[fleet_id])["Fleets"]
+    assert len(fleets) == 1
+    assert fleets[0]["FleetState"] == "deleted_running"
+
+    # Verify instances are still running (not terminated)
+    instance_res = conn.describe_fleet_instances(FleetId=fleet_id)
+    instances_after = instance_res["ActiveInstances"]
+    assert len(instances_after) == 3
+
+    # Verify instances are still running in EC2
+    ec2_instances = conn.describe_instances(InstanceIds=instance_ids)
+    for reservation in ec2_instances["Reservations"]:
+        for instance in reservation["Instances"]:
+            assert instance["State"]["Name"] == "running"
+
+    # Now try to delete the fleet WITH terminating instances
+    # This should work because instances still exist
+    delete_fleet_out_2 = conn.delete_fleets(
+        FleetIds=[fleet_id], TerminateInstances=True
+    )
+
+    assert len(delete_fleet_out_2["SuccessfulFleetDeletions"]) == 1
+    current_state_2 = delete_fleet_out_2["SuccessfulFleetDeletions"][0]["CurrentFleetState"]
+    assert current_state_2 == "deleted_terminating"
+
+    # Verify instances are now terminated
+    instance_res = conn.describe_fleet_instances(FleetId=fleet_id)
+    instances_final = instance_res["ActiveInstances"]
+    assert len(instances_final) == 0
 
 
 @mock_ec2

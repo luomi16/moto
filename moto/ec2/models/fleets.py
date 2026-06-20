@@ -314,6 +314,8 @@ class FleetsBackend:
             if terminate_instances:
                 fleet.target_capacity = 0
                 fleet.terminate_instances()
+                fleet.state = "deleted_terminating"
+            else:
+                fleet.state = "deleted_running"
             fleets.append(fleet)
-            fleet.state = "deleted"
         return fleets
